@@ -138,6 +138,7 @@
     <ClCompile Include="ObjLoader.cpp" />
     <ClCompile Include="RenderingSystem.cpp" />
     <ClCompile Include="RenderingSystem2.cpp" />
+    <ClCompile Include="Terrain.cpp" />
     <ClCompile Include="test.cpp" />
     <ClCompile Include="WindowManager.cpp" />
   </ItemGroup>
@@ -148,6 +149,7 @@
     <ClInclude Include="ObjLoader.h" />
     <ClInclude Include="RenderingSystem.h" />
     <ClInclude Include="stb_image.h" />
+    <ClInclude Include="Terrain.h" />
     <ClInclude Include="WindowManager.h" />
   </ItemGroup>
   <ItemGroup>
@@ -176,6 +178,11 @@
       <FileType>Document</FileType>
     </None>
     <None Include="Water.hlsl">
+      <FileType>Document</FileType>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="Terrain.hlsl">
       <FileType>Document</FileType>
     </None>
   </ItemGroup>

@@ -27,7 +27,7 @@ bool App::Initialize(HINSTANCE hInstance, int nCmdShow)
         m_input  = new Input();
         m_input->Reset();
 
-        if (!m_window->Create(this, hInstance, nCmdShow, 1280, 720, L"DX12 Deferred"))
+        if (!m_window->Create(this, hInstance, nCmdShow, 1280, 720, L"DX12 Terrain"))
             return false;
 
         m_secondsPerTick = 1.0 / GetQpf();
@@ -42,6 +42,9 @@ bool App::Initialize(HINSTANCE hInstance, int nCmdShow)
 
         if (!m_renderer->Initialize(m_window->GetHwnd(), w, h))
             return false;
+
+        // Стартовая камера над ландшафтом (позиция зависит от размера карты)
+        m_renderer->GetTerrainStartCamera(m_camPos, m_camYaw, m_camPitch);
 
         return true;
     }
@@ -88,13 +91,14 @@ void App::Update(float dt)
     const bool f5    = m_input->IsKeyDown('Z');
     const bool f6    = m_input->IsKeyDown(VK_F5);
     const bool f7    = m_input->IsKeyDown(VK_F6);
-    const bool waterToggle = m_input->IsKeyDown('X');
-    const bool particlesToggle = m_input->IsKeyDown('C');
-    // static (не член класса App) — Application.h не трогаем; переживает
-    // вызовы Update() так же, как обычный член, т.к. App существует в одном экземпляре
-    static bool s_prevParticlesToggle = false;
-    const bool ampUp    = m_input->IsKeyDown(VK_OEM_PERIOD);  // .
-    const bool ampDown  = m_input->IsKeyDown(VK_OEM_COMMA);   // ,
+    // Новые хоткеи ландшафта. Прошлые состояния — static (Application.h не трогаем).
+    const bool lodDbg   = m_input->IsKeyDown('L');
+    const bool freezeK  = m_input->IsKeyDown('V');
+    const bool modelK   = m_input->IsKeyDown('O');
+    const bool lodUp    = m_input->IsKeyDown(VK_NEXT);    // PageDown — грубее (LOD ближе)
+    const bool lodDown  = m_input->IsKeyDown(VK_PRIOR);   // PageUp   — детальнее
+    static bool s_prevLodDbg = false, s_prevFreeze = false, s_prevModel = false;
+    static bool s_prevLodUp = false, s_prevLodDown = false;
     const bool tileUp   = m_input->IsKeyDown('M');
     const bool tileDown = m_input->IsKeyDown('N');
     const bool f4    = m_input->IsKeyDown(VK_F4);
@@ -139,19 +143,24 @@ void App::Update(float dt)
     if (f7 && !m_prevF7)
         m_renderer->ToggleDebugCascades();
 
-    // ── X: toggle water ───────────────────────────────────────────────────
-    if (waterToggle && !m_prevWaterToggle)
-        m_renderer->ToggleWater();
+    // ── L: раскраска узлов по уровню LOD ──────────────────────────────────
+    if (lodDbg && !s_prevLodDbg)
+        m_renderer->ToggleTerrainLodDebug();
 
-    // ── C: toggle частиц ─────────────────────────────────────────────────
-    if (particlesToggle && !s_prevParticlesToggle)
-        m_renderer->ToggleParticles();
+    // ── V: заморозить выбор узлов (LOD/culling) — можно облететь и увидеть,
+    //       что именно отсекается ─────────────────────────────────────────
+    if (freezeK && !s_prevFreeze)
+        m_renderer->ToggleTerrainFreeze();
 
-    // ── , / . : амплитуда волн ───────────────────────────────────────────
-    if (ampUp && !m_prevAmpUp)
-        m_renderer->SetWaterAmpMul(0.2f);
-    if (ampDown && !m_prevAmpDown)
-        m_renderer->SetWaterAmpMul(-0.2f);
+    // ── O: показать/скрыть модель из model.obj ────────────────────────────
+    if (modelK && !s_prevModel)
+        m_renderer->ToggleModel();
+
+    // ── PageUp / PageDown: дальность перехода между уровнями LOD ──────────
+    if (lodDown && !s_prevLodDown)
+        m_renderer->AdjustTerrainLod(1.15f);
+    if (lodUp && !s_prevLodUp)
+        m_renderer->AdjustTerrainLod(1.0f / 1.15f);
 
     // ── M / N : масштаб тайлинга теневой текстуры ─────────────────────────
     if (tileUp && !m_prevTileUp)
@@ -186,10 +195,8 @@ void App::Update(float dt)
     m_prevF5    = f5;
     m_prevF6    = f6;
     m_prevF7    = f7;
-    m_prevWaterToggle = waterToggle;
-    s_prevParticlesToggle = particlesToggle;
-    m_prevAmpUp       = ampUp;
-    m_prevAmpDown     = ampDown;
+    s_prevLodDbg = lodDbg;  s_prevFreeze = freezeK;  s_prevModel = modelK;
+    s_prevLodUp  = lodUp;   s_prevLodDown = lodDown;
     m_prevTileUp      = tileUp;
     m_prevTileDown    = tileDown;
     m_prevPlus  = plus;
@@ -198,6 +205,8 @@ void App::Update(float dt)
     m_prevLBrk  = lbrk;
 
     // ── Заголовок окна (~раз в 0.5 сек) ──────────────────────────────────
+    static float s_fpsTime = 0.f; static int s_fpsFrames = 0;
+    s_fpsTime += dt; ++s_fpsFrames;
     m_titleTimer += dt;
     if (m_titleTimer >= 0.5f && m_window)
     {
@@ -208,28 +217,23 @@ void App::Update(float dt)
             cullMode = m_renderer->IsOctreeCullingOn()
                 ? "Frustum+Octree" : "Frustum";
 
+        const TerrainStats& ts = m_renderer->GetTerrainStats();
+        const float fps = (s_fpsTime > 0.f) ? (float)s_fpsFrames / s_fpsTime : 0.f;
+        s_fpsTime = 0.f; s_fpsFrames = 0;
+
         wchar_t title[512];
         swprintf_s(title,
-            L"DX12 Deferred  |  Vis:%d  |  Cull:%hs  |"
-            L"  Tess:%hs(%.0f)  |  Disp:%.1f  |  NM:%hs  |  Wire:%hs"
-            L"  |  F1=Frustum F2=Oct F3=Tess F4=NM F5=FX F6=CscDbg X=Water C=Particles ,/.=Amp Z=Wire +/-=Factor []=Disp",
-            m_renderer->GetVisibleCount(),
+            L"DX12 Terrain | FPS:%.0f | Nodes:%d (visited %d, culled %d) | Tris:%.2fM | Draws:%d | "
+            L"Cull:%hs | LOD x%.1f%hs%hs | L0:%d L1:%d L2:%d L3:%d L4:%d | Wire:%hs | "
+            L"F1 Cull  L LodColor  V Freeze  PgUp/PgDn LOD  Z Wire  O Model  Shift/Ctrl speed",
+            fps, ts.nodesDrawn, ts.nodesTested, ts.nodesCulled,
+            (double)ts.triangles / 1.0e6, ts.drawCalls,
             cullMode,
-            m_renderer->IsTessellationOn() ? "ON " : "OFF",
-            m_renderer->GetTessFactorNear(),
-            m_renderer->GetDisplacementScale(),
-            m_renderer->IsNormalMappingOn() ? "ON" : "OFF",
-            m_renderer->IsWireframeOn()    ? "ON" : "OFF",
-            [&]() -> const char* {
-                switch(m_renderer->GetPostFxMode()) {
-                    case 1: return "FishEye";
-                    case 2: return "VHS";
-                    case 3: return "Both";
-                    default: return "Off";
-                }
-            }(),
-            m_renderer->IsWaterOn() ? "ON" : "OFF",
-            m_renderer->GetWaterAmpMul());
+            m_renderer->GetTerrainLodFactor(),
+            m_renderer->IsTerrainLodDebug() ? " [LodColor]" : "",
+            m_renderer->IsTerrainFrozen()   ? " [FROZEN]"   : "",
+            ts.perLevel[0], ts.perLevel[1], ts.perLevel[2], ts.perLevel[3], ts.perLevel[4],
+            m_renderer->IsWireframeOn() ? "ON" : "OFF");
 
         SetWindowTextW(m_window->GetHwnd(), title);
     }
@@ -267,7 +271,8 @@ void App::Update(float dt)
     }
 
     float speed = 200.0f;
-    if (m_input->IsKeyDown(VK_SHIFT)) speed = 600.0f;
+    if (m_input->IsKeyDown(VK_SHIFT))   speed = 600.0f;
+    if (m_input->IsKeyDown(VK_CONTROL)) speed = 2000.0f;   // быстрый облёт карты
 
     XMVECTOR fwd   = XMVector3Normalize(XMVectorSet(sinf(m_camYaw), 0.f, cosf(m_camYaw), 0.f));
     XMVECTOR right = XMVector3Normalize(XMVector3Cross(XMVectorSet(0,1,0,0), fwd));

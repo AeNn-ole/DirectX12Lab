@@ -14,6 +14,7 @@
 #include "ObjLoader.h"
 #include "GBuffer.h"
 #include "Octree.h"
+#include "Terrain.h"
 
 class RenderingSystem
 {
@@ -48,15 +49,18 @@ public:
     void  AdjustShadowTexTiling(float m) { m_shadowTexTiling = (std::max)(0.001f, m_shadowTexTiling + m); }
     float GetShadowTexTiling()   const { return m_shadowTexTiling; }
 
-    void  ToggleWater()          { m_waterEnabled = !m_waterEnabled; }
-    bool  IsWaterOn()            const { return m_waterEnabled; }
-    void  SetWaterSpeedMul(float m) { m_waterSpeedMul = (std::max)(0.f, m_waterSpeedMul + m); }
-    void  SetWaterAmpMul(float m)   { m_waterAmpMul   = (std::max)(0.f, m_waterAmpMul + m); }
-    float GetWaterSpeedMul()     const { return m_waterSpeedMul; }
-    float GetWaterAmpMul()       const { return m_waterAmpMul; }
-
-    void  ToggleParticles()      { m_particlesEnabled = !m_particlesEnabled; }
-    bool  IsParticlesOn()        const { return m_particlesEnabled; }
+    // ── Ландшафт (ЛР «Ландшафт») ──────────────────────────────────────────
+    void  ToggleTerrainLodDebug()    { m_terrain.ToggleDebugLod(); }
+    bool  IsTerrainLodDebug()        const { return m_terrain.IsDebugLod(); }
+    void  ToggleTerrainFreeze()      { m_terrain.ToggleFreeze(); }
+    bool  IsTerrainFrozen()          const { return m_terrain.IsFrozen(); }
+    void  AdjustTerrainLod(float mul) { m_terrain.AdjustLodFactor(mul); }
+    float GetTerrainLodFactor()      const { return m_terrain.GetLodFactor(); }
+    const TerrainStats& GetTerrainStats() const { return m_terrain.GetStats(); }
+    void  GetTerrainStartCamera(DirectX::XMFLOAT3& pos, float& yaw, float& pitch) const
+    { m_terrain.GetStartCamera(pos, yaw, pitch); }
+    void  ToggleModel()              { m_drawModel = !m_drawModel; }
+    bool  IsModelOn()                const { return m_drawModel; }
 
     bool  IsTessellationOn()     const { return m_tessellationEnabled; }
     bool  IsNormalMappingOn()    const { return m_normalMappingEnabled; }
@@ -102,26 +106,13 @@ private:
     bool BuildShadowPSO();
     void UpdateCsmCascades();
     void ShadowPass();
-    bool BuildWaterGeometry();
-    bool BuildWaterPSO();
     bool CreateShadowAreaTexture();
-    void UpdateWaterCB();
-    void WaterPass();
 
     // Пересоздать PSO при смене режима тесселяции
     void RebuildGeometryPSO();
     bool CreateHdrRT();
     bool BuildPostFxPSO();
     void PostFxPass();
-
-    // ── Частицы (Homework #6) ────────────────────────────────────────────
-    bool BuildParticleBuffers();
-    bool BuildTeapotMesh();
-    bool BuildParticleRootSignatures();
-    bool BuildParticlePSOs();
-    void UpdateParticleSimCB(float dt, float totalTime);
-    void ParticlesSimPass();
-    void ParticlesRenderPass();
 
 private:
     // ── Константы ─────────────────────────────────────────────────────────
@@ -302,152 +293,16 @@ private:
     bool  m_debugCascades = false;
 
     // ═══════════════════════════════════════════════════════════════════
-    // Вода — процедурная тесселированная анимированная поверхность
+    // Ландшафт — квадродерево + карта высот из тайлов (см. Terrain.h)
     // ═══════════════════════════════════════════════════════════════════
-    struct WaterVertex { DirectX::XMFLOAT3 Pos; };
-
-    struct alignas(16) WaterCB
-    {
-        DirectX::XMFLOAT4X4 World;
-        DirectX::XMFLOAT4X4 WorldViewProj;
-        DirectX::XMFLOAT3   EyePosW;   float Time = 0.f;
-        DirectX::XMFLOAT3   LightDirW; float _pad0 = 0.f;
-
-        DirectX::XMFLOAT4   WaveDir0Amp{  1.0f, 0.3f, 1.2f, 0.04f };
-        DirectX::XMFLOAT4   WaveDir1Amp{  0.4f, 1.0f, 0.7f, 0.08f };
-        DirectX::XMFLOAT4   WaveDir2Amp{ -0.7f, 0.6f, 0.4f, 0.15f };
-        DirectX::XMFLOAT4   WaveDir3Amp{  0.8f,-0.5f, 0.25f,0.30f };
-        DirectX::XMFLOAT4   WaveSpeeds { 1.0f, 1.4f, 2.0f, 2.6f };
-
-        float TessFactorNear = 12.f;
-        float TessFactorFar  = 1.f;
-        float TessDistNear   = 15.f;
-        float TessDistFar    = 250.f;
-
-        DirectX::XMFLOAT4 ShallowColor{ 0.25f, 0.55f, 0.55f, 1.f };
-        DirectX::XMFLOAT4 DeepColor   { 0.02f, 0.10f, 0.18f, 1.f };
-    };
-
-    static constexpr int kWaterGridN     = 64;     // N×N вершин сетки
-    static constexpr float kWaterWorldSize = 400.f; // размер плоскости в world units
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_waterVB;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_waterIB;
-    D3D12_VERTEX_BUFFER_VIEW m_waterVbv{};
-    D3D12_INDEX_BUFFER_VIEW  m_waterIbv{};
-    uint32_t                 m_waterIndexCount = 0;
-
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_waterRootSig;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_waterPSO;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_waterWirePSO;
-    Microsoft::WRL::ComPtr<ID3DBlob> m_waterVS, m_waterHS, m_waterDS, m_waterPS;
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_waterCB;
-    uint8_t* m_mappedWaterCB = nullptr;
-
-    bool  m_waterEnabled   = true;
-    float m_waterSpeedMul  = 1.f;
-    float m_waterAmpMul    = 1.f;
-    float m_waterY         = 0.f; // высота плоскости воды (мировой Y)
+    Terrain m_terrain;
+    bool    m_drawModel = false;   // модель из model.obj; по умолчанию скрыта (клавиша O)
 
     // ── Текстура для затенённых областей (доп. задание) ───────────────────
     // Полностью заменяет цвет пикселя там, где shadowFactor близок к 0.
     // SRV кладётся в cbvSrvHeap слот [4N+6], читается в Lighting.hlsl как t5.
     Microsoft::WRL::ComPtr<ID3D12Resource> m_shadowTex;
     float m_shadowTexTiling = 0.1f; // масштаб world-space UV для тайлинга
-
-    // ═══════════════════════════════════════════════════════════════════
-    // Частицы — GPU-driven simulation (Homework #6)
-    // ═══════════════════════════════════════════════════════════════════
-    static constexpr uint32_t kMaxParticles      = 65536;
-    static constexpr uint32_t kParticlesPerFrame = 4; // OBJ-меш через GS требует меньше экземпляров
-
-    struct alignas(16) GpuParticle
-    {
-        DirectX::XMFLOAT3 Position;
-        float             Age;
-        DirectX::XMFLOAT3 Velocity;
-        float             Lifetime;
-        DirectX::XMFLOAT4 Color;
-        float             Size;
-        DirectX::XMFLOAT3 _pad{};
-    };
-
-    struct alignas(16) ParticleSimCB
-    {
-        DirectX::XMFLOAT3 EmitterPos{ 0.f, 6.f, 0.f };   float DeltaTime = 0.f;
-        DirectX::XMFLOAT3 EmitterVel{ 0.f, 9.f, 0.f };   float TotalTime = 0.f;
-        DirectX::XMFLOAT3 Gravity{ 0.f, -9.8f, 0.f };    uint32_t EmitCount = 0;
-        DirectX::XMFLOAT2 LifetimeMinMax{ 2.5f, 4.5f };
-        DirectX::XMFLOAT2 SizeMinMax{ 0.15f, 0.45f };
-        DirectX::XMFLOAT4 ColorStart{ 1.0f, 0.55f, 0.10f, 1.f };
-        DirectX::XMFLOAT4 ColorEnd{ 0.25f, 0.20f, 0.22f, 1.f };
-        uint32_t MaxParticles = 0;
-        uint32_t RandomSeed   = 0;
-        DirectX::XMFLOAT2 EmitterSpread{ 1.2f, 1.2f };
-        uint32_t TeapotIndexCount = 0;              // ← новое: размер меша чайника (константа)
-        DirectX::XMFLOAT3 _padSim{};                 // добивание строки до 16 байт
-    };
-
-    struct alignas(16) ParticleRenderCB
-    {
-        DirectX::XMFLOAT4X4 ViewProj;
-        DirectX::XMFLOAT3   CameraRight; float _p0 = 0.f;
-        DirectX::XMFLOAT3   CameraUp;    float _p1 = 0.f;
-        DirectX::XMFLOAT3   EyePosW;     float _p2 = 0.f;
-        DirectX::XMFLOAT3   LightDirW;   float _p3 = 0.f;
-        DirectX::XMFLOAT4   AmbientColor{ 0.15f, 0.15f, 0.18f, 1.f };
-    };
-
-    // Меш и текстура чайника загружаются из teapot.obj и textures/konvica.png.
-    struct TeapotVertex
-    {
-        DirectX::XMFLOAT3 Pos;
-        DirectX::XMFLOAT3 Normal;
-        DirectX::XMFLOAT2 TexCoord;
-    };
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_teapotVB;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_teapotIB;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_teapotTexture;
-    D3D12_VERTEX_BUFFER_VIEW m_teapotVBView{};
-    D3D12_INDEX_BUFFER_VIEW  m_teapotIBView{};
-    uint32_t m_teapotIndexCount = 0;
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particlePool;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleAlive[2];
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleAliveCounter[2];
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleDead;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleDeadCounter;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleDrawArgs;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleDispatchArgs;
-
-    // Отдельная shader-visible куча CBV/SRV/UAV только для частиц (10 слотов,
-    // раскладка описана в BuildParticleRootSignatures) — не трогает layout
-    // основной m_cbvSrvHeap.
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_particlesHeap;
-    uint32_t m_particlesDescSize = 0;
-
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_particleSimRootSig;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> m_particleRenderRootSig;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_particleUpdatePSO;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_particleEmitPSO;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_particleArgsPSO;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_particleRenderPSO;
-
-    Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_particleDrawCmdSig;
-    Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_particleDispatchCmdSig;
-
-    Microsoft::WRL::ComPtr<ID3DBlob> m_particleCSUpdate, m_particleCSEmit, m_particleCSArgs;
-    Microsoft::WRL::ComPtr<ID3DBlob> m_particleVS, m_particleGS, m_particlePS;
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleSimCB;
-    uint8_t* m_mappedParticleSimCB = nullptr;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_particleRenderCBRes;
-    uint8_t* m_mappedParticleRenderCB = nullptr;
-
-    int   m_particlePing     = 0;    // 0 или 1 — кто сейчас физически "AliveOut"
-    bool  m_particlesEnabled = true;
-    DirectX::XMFLOAT3 m_particleEmitterPos{ 0.f, 6.f, 0.f };
 
     ObjModel                 m_model;
     std::vector<GpuMaterial> m_gpuMaterials;
@@ -458,7 +313,7 @@ private:
     float                     m_modelRadius = 1.f;
 
     // ── Culling ───────────────────────────────────────────────────────────
-    bool             m_frustumCullingEnabled = false;
+    bool             m_frustumCullingEnabled = true;
     bool             m_octreeCullingEnabled  = false;
     FrustumPlanes    m_frustumPlanes{};
     Octree           m_octree;
