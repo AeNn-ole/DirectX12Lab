@@ -62,6 +62,25 @@ public:
     void  ToggleModel()              { m_drawModel = !m_drawModel; }
     bool  IsModelOn()                const { return m_drawModel; }
 
+    // ── TAA (ЛР «Anti-Aliasing») ──────────────────────────────────────────
+    void  ToggleTaa()                { m_taaEnabled = !m_taaEnabled; m_taaReset = true; }
+    bool  IsTaaOn()                  const { return m_taaEnabled; }
+    // 0 полный TAA | 1 без clamp истории | 2 без репроекции | 3 без джиттера
+    void  CycleTaaMode()             { m_taaMode = (m_taaMode + 1) % 4; }
+    int   GetTaaMode()               const { return m_taaMode; }
+
+    // Сила сглаживания.
+    //  * размер (амплитуда джиттера): 0 = нет сглаживания, 1 = стандарт (±0.5 пикселя),
+    //    2 = ±1 пиксель: края мягче и сглаживание заметнее, но картинка чуть «мыльнее»
+    //  * доля истории: чем она выше, тем больше кадров усредняется (сильнее и стабильнее,
+    //    но дольше «догоняет» движение)
+    void  AdjustTaaJitterScale(float delta)
+    { m_taaJitterScale = (std::min)((std::max)(m_taaJitterScale + delta, 0.f), 3.f); }
+    void  AdjustTaaHistory(float mulBlend)   // умножает вес ТЕКУЩЕГО кадра
+    { m_taaBlend = (std::min)((std::max)(m_taaBlend * mulBlend, 0.02f), 0.5f); }
+    float GetTaaJitterScale()        const { return m_taaJitterScale; }
+    float GetTaaHistoryPercent()     const { return (1.f - m_taaBlend) * 100.f; }
+
     bool  IsTessellationOn()     const { return m_tessellationEnabled; }
     bool  IsNormalMappingOn()    const { return m_normalMappingEnabled; }
     bool  IsWireframeOn()        const { return m_wireframe; }
@@ -112,7 +131,13 @@ private:
     void RebuildGeometryPSO();
     bool CreateHdrRT();
     bool BuildPostFxPSO();
-    void PostFxPass();
+    void PostFxPass(uint32_t srcSlot);   // srcSlot — слот SRV с картинкой для постобработки
+
+    // ── TAA ───────────────────────────────────────────────────────────────
+    bool     CreateTaaResources();   // две history-текстуры (ping-pong) + RTV + SRV
+    bool     BuildTaaPSO();          // шейдер, корневая подпись, PSO, константный буфер
+    void     UpdateJitter();         // m_projJ = m_proj + субпиксельный сдвиг
+    uint32_t TaaPass();              // resolve; возвращает слот SRV результата
 
 private:
     // ── Константы ─────────────────────────────────────────────────────────
@@ -131,6 +156,11 @@ private:
     //   [3N .. 4N-1]      SRV → displacement map материала i (geom/DS param[4])
     //   [4N .. 4N+2]      SRV → G-Buffer (albedo, norm, spec) (light param[0])
     //   [4N+3]            SRV → глубина                        (light param[0]+3)
+    //   [4N+4]            SRV → shadow map (CSM)
+    //   [4N+5]            SRV → HDR RT (результат освещения)
+    //   [4N+6]            SRV → текстура затенённых областей
+    //   [4N+7 .. 4N+9]    SRV → ландшафт (карта высот, список узлов, цвет)
+    //   [4N+10, 4N+11]    SRV → TAA history 0 и 1 (ping-pong)
     // ─────────────────────────────────────────────────────────────────────
 
     // ── Вложенные структуры ───────────────────────────────────────────────
@@ -367,5 +397,47 @@ private:
         int   gMode;
         float gFishStrength;
         float gVhsStrength;
+    };
+
+    // ═══════════════════════════════════════════════════════════════════
+    // TAA — Temporal Anti-Aliasing (см. Taa.hlsl)
+    // ═══════════════════════════════════════════════════════════════════
+    static constexpr int kTaaJitterSamples = 8;   // длина последовательности Холтона
+
+    bool  m_taaEnabled   = true;
+    int   m_taaMode      = 0;       // см. CycleTaaMode()
+    bool  m_taaReset     = true;    // истории нет -> в этом кадре берём только текущий
+    int   m_taaCur       = 0;       // в какую из двух history-текстур пишем в этом кадре
+    int   m_jitterIndex  = 0;
+    float m_taaBlend     = 0.1f;    // вес текущего кадра (остальное — история)
+    float m_taaJitterScale = 1.0f;  // множитель амплитуды джиттера (размер сглаживания)
+    float m_taaClampGamma = 1.25f;  // ширина коробки variance clipping
+
+    DirectX::XMFLOAT4X4 m_projJ{};          // проекция С джиттером (G-буфер, освещение)
+    DirectX::XMFLOAT4X4 m_prevViewProj{};   // view*proj БЕЗ джиттера прошлого кадра
+    DirectX::XMFLOAT2   m_jitterPx{ 0.f, 0.f }; // текущий сдвиг в пикселях (для отладки)
+
+    Microsoft::WRL::ComPtr<ID3D12Resource>       m_taaHistory[2];
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_taaRtvHeap;       // 2 RTV
+    D3D12_CPU_DESCRIPTOR_HANDLE                  m_taaRtv[2]{};
+
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>  m_taaRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  m_taaPSO;
+    Microsoft::WRL::ComPtr<ID3DBlob>             m_taaVS, m_taaPS;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       m_taaCB;
+    uint8_t*                                     m_mappedTaaCB = nullptr;
+
+    // Раскладка должна совпадать с cbuffer TaaCB в Taa.hlsl
+    struct alignas(16) TaaConstants
+    {
+        DirectX::XMFLOAT4X4 InvViewProjJit;   // транспонирована
+        DirectX::XMFLOAT4X4 ViewProj;         // транспонирована, без джиттера
+        DirectX::XMFLOAT4X4 PrevViewProj;     // транспонирована, без джиттера
+        DirectX::XMFLOAT2   ScreenSize;
+        DirectX::XMFLOAT2   InvScreenSize;
+        float               Blend;
+        int                 Reset;
+        int                 Mode;
+        float               ClampGamma;
     };
 };

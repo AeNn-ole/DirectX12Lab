@@ -81,5 +81,6 @@
     <None Include="ParticlesSim.hlsl" />
     <None Include="Water.hlsl" />
     <None Include="Terrain.hlsl" />
+    <None Include="Taa.hlsl" />
   </ItemGroup>
 </Project>

@@ -75,7 +75,7 @@ void RenderingSystem::UpdateInstanceCB(int instIdx)
     PerInstanceCB cb{};
     XMMATRIX world = XMLoadFloat4x4(&inst.World);
     XMMATRIX view  = XMLoadFloat4x4(&m_view);
-    XMMATRIX proj  = XMLoadFloat4x4(&m_proj);
+    XMMATRIX proj  = XMLoadFloat4x4(&m_projJ);   // с джиттером (TAA)
     XMStoreFloat4x4(&cb.World,         XMMatrixTranspose(world));
     XMStoreFloat4x4(&cb.WorldViewProj, XMMatrixTranspose(world * view * proj));
     cb.EyePosW  = m_eyePos;
@@ -154,7 +154,11 @@ void RenderingSystem::UpdateLightingCB()
     XMMATRIX proj     = XMLoadFloat4x4(&m_proj);
     XMMATRIX viewProj = view * proj;
     XMVECTOR det;
-    XMMATRIX invVP = XMMatrixInverse(&det, viewProj);
+    // Освещение восстанавливает мировую позицию по глубине G-буфера, а тот
+    // растеризован с джиттером, поэтому обратная матрица тоже с джиттером.
+    // Фрустум для culling берём без джиттера (ниже: viewProj).
+    XMMATRIX viewProjJ = view * XMLoadFloat4x4(&m_projJ);
+    XMMATRIX invVP = XMMatrixInverse(&det, viewProjJ);
 
     XMFLOAT4X4 vpf; XMStoreFloat4x4(&vpf, viewProj);
     m_frustumPlanes = ExtractFrustumPlanes(vpf);
@@ -365,7 +369,7 @@ void RenderingSystem::LightingPass()
 // ─────────────────────────────────────────────────────────────────────────────
 // PostFxPass — читает HDR RT, пишет в back buffer с пост-эффектами
 // ─────────────────────────────────────────────────────────────────────────────
-void RenderingSystem::PostFxPass()
+void RenderingSystem::PostFxPass(uint32_t srcSlot)
 {
     // Обновляем CB
     static LARGE_INTEGER freq2{}, t02{};
@@ -398,10 +402,10 @@ void RenderingSystem::PostFxPass()
     ID3D12DescriptorHeap* heaps[] = { m_cbvSrvHeap.Get() };
     m_cmdList->SetDescriptorHeaps(1, heaps);
 
-    // HDR RT SRV в слоте [4N+5]
+    // Источник: HDR RT [4N+5] (TAA выкл.) или history-текстура TAA [4N+10/11]
     D3D12_GPU_DESCRIPTOR_HANDLE srvH =
         m_cbvSrvHeap->GetGPUDescriptorHandleForHeapStart();
-    srvH.ptr += (SIZE_T)((4 * m_numMaterials + 5) * m_cbvSrvDescriptorSize);
+    srvH.ptr += (SIZE_T)(srcSlot * m_cbvSrvDescriptorSize);
     m_cmdList->SetGraphicsRootDescriptorTable(0, srvH);
     m_cmdList->SetGraphicsRootConstantBufferView(1, m_postFxCB->GetGPUVirtualAddress());
 
@@ -626,10 +630,12 @@ void RenderingSystem::Draw()
 {
     if (!m_initialized) return;
 
+    UpdateJitter();   // m_projJ = m_proj + субпиксельный сдвиг этого кадра (TAA)
     UpdateLightingCB();
     CollectVisibleInstances();
-    // Ландшафт: обход квадродерева (LOD + frustum culling) и заливка списка узлов
-    m_terrain.Update(m_view, m_proj, m_eyePos, m_frustumCullingEnabled);
+    // Ландшафт: обход квадродерева (LOD + frustum culling) и заливка списка узлов.
+    // Передаём проекцию С джиттером: по ней рисуется G-буфер ландшафта.
+    m_terrain.Update(m_view, m_projJ, m_eyePos, m_frustumCullingEnabled);
 
     ThrowIfFailed2(m_cmdAlloc->Reset(), "Alloc Draw");
     ThrowIfFailed2(m_cmdList->Reset(m_cmdAlloc.Get(), m_geometryPSO.Get()), "List Draw");
@@ -647,7 +653,10 @@ void RenderingSystem::Draw()
     GeometryPass();
     if (!m_wireframe) {
         LightingPass();
-        PostFxPass();
+        uint32_t postSrc = 4 * m_numMaterials + 5;     // HDR RT (без TAA)
+        if (m_taaEnabled)
+            postSrc = TaaPass();                       // HDR RT + история -> новая история
+        PostFxPass(postSrc);
     }
 
     D3D12_RESOURCE_BARRIER toPresent = toRT;
@@ -662,6 +671,10 @@ void RenderingSystem::Draw()
     ThrowIfFailed2(m_swapChain->Present(1, 0), "Present");
     m_currBackBuffer = (m_currBackBuffer + 1) % kSwapChainBufferCount;
     FlushCommandQueue();
+
+    // view*proj этого кадра (без джиттера) станет «прошлым» для следующего
+    XMStoreFloat4x4(&m_prevViewProj,
+        XMLoadFloat4x4(&m_view) * XMLoadFloat4x4(&m_proj));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -697,6 +710,7 @@ void RenderingSystem::OnResize(uint32_t width, uint32_t height)
     RecreateDepthSRV();
     CreateShadowMap();
     CreateHdrRT();
+    CreateTaaResources();   // история старого размера недействительна
 
     m_viewport    = { 0, 0, (float)width, (float)height, 0, 1 };
     m_scissorRect = { 0, 0, (LONG)width,  (LONG)height };

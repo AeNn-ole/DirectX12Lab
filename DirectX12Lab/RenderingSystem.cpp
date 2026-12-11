@@ -109,6 +109,8 @@ bool RenderingSystem::Initialize(HWND hwnd, uint32_t width, uint32_t height)
     BuildPSOs();
     CreateHdrRT();
     BuildPostFxPSO();
+    CreateTaaResources();   // history-текстуры TAA (нужен HDR-формат и куча, поэтому после CreateHdrRT)
+    BuildTaaPSO();
     CreateShadowMap();
     BuildShadowPSO();
     CreateShadowAreaTexture();
@@ -467,7 +469,7 @@ bool RenderingSystem::BuildDescriptorViews()
 
     {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
-        hd.NumDescriptors = 4 * N + 10;  // N CBV + N albedo + N normal + N disp + 3 GBuf + 1 depth + 1 shadow map + 1 HDR RT + 1 shadow texture + 3 terrain (heightmap, node list, colormap)
+        hd.NumDescriptors = 4 * N + 12;  // (+2 слота TAA history: 4N+10, 4N+11) // N CBV + N albedo + N normal + N disp + 3 GBuf + 1 depth + 1 shadow map + 1 HDR RT + 1 shadow texture + 3 terrain (heightmap, node list, colormap)
         hd.Type  = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ThrowIfFailed(m_device->CreateDescriptorHeap(&hd,
@@ -1128,4 +1130,314 @@ bool RenderingSystem::CreateShadowAreaTexture()
     m_device->CreateShaderResourceView(m_shadowTex.Get(), &srvd, srvH);
 
     return true;
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// TAA — Temporal Anti-Aliasing
+//
+// Порядок в кадре:  UpdateJitter (начало Draw)  ->  ... G-буфер и освещение
+// рисуются с «трясёной» проекцией ...  ->  TaaPass (смешивание с историей)  ->
+// PostFxPass читает результат TaaPass.
+// Шейдер resolve-прохода — Taa.hlsl.
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Последовательность Холтона (low-discrepancy): значения в [0,1), равномерно
+// «заполняют» отрезок без повторов и без слипания, лучше, чем rand().
+// Для x берём основание 2, для y основание 3: пары (x,y) равномерно покрывают
+// пиксель. index начинается с 1 (при 0 результат был бы 0).
+static float Halton(int index, int base)
+{
+    float f = 1.f, r = 0.f;
+    while (index > 0)
+    {
+        f /= (float)base;
+        r += f * (float)(index % base);
+        index /= base;
+    }
+    return r;
+}
+
+// Сдвиг проекции на субпиксель. Вызывается в начале каждого кадра.
+//
+// Как это работает: после умножения на проекцию и деления на w получаем
+// NDC.x = x * P._11 / z + P._31.  То есть добавка к P._31 сдвигает ВСЮ картинку
+// по X на константу в NDC (то же с _32 для Y). Весь NDC по ширине — это 2 единицы
+// на width пикселей, значит 1 пиксель = 2/width.
+void RenderingSystem::UpdateJitter()
+{
+    m_projJ      = m_proj;     // по умолчанию — без сдвига
+    m_jitterPx   = { 0.f, 0.f };
+
+    // Wireframe рисуется мимо G-буфера и TAA: истории нет, джиттер не нужен.
+    if (m_wireframe)
+    {
+        m_taaReset = true;
+        return;
+    }
+    if (!m_taaEnabled || m_taaMode == 3)   // режим 3 — «TAA без джиттера» для демонстрации
+        return;
+
+    m_jitterIndex = (m_jitterIndex % kTaaJitterSamples) + 1;       // 1..8, по кругу
+    // [-0.5 .. 0.5) пикселя, умноженное на m_taaJitterScale (размер сглаживания)
+    const float jx = (Halton(m_jitterIndex, 2) - 0.5f) * m_taaJitterScale;
+    const float jy = (Halton(m_jitterIndex, 3) - 0.5f) * m_taaJitterScale;
+    m_jitterPx = { jx, jy };
+
+    m_projJ._31 += 2.f * jx / (float)m_width;
+    m_projJ._32 += 2.f * jy / (float)m_height;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Две текстуры истории (ping-pong): в кадре N читаем одну, пишем в другую,
+// в кадре N+1 меняем местами. Читать и писать одну и ту же текстуру нельзя.
+// Формат тот же, что у HDR RT: накапливаем линейный HDR, до пост-эффектов.
+// ─────────────────────────────────────────────────────────────────────────────
+bool RenderingSystem::CreateTaaResources()
+{
+    m_taaHistory[0].Reset();
+    m_taaHistory[1].Reset();
+
+    if (!m_taaRtvHeap)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.NumDescriptors = 2;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        ThrowIfFailed(m_device->CreateDescriptorHeap(&hd,
+            IID_PPV_ARGS(&m_taaRtvHeap)), "TAA RTV Heap");
+    }
+
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width            = m_width;
+    td.Height           = m_height;
+    td.DepthOrArraySize = 1;
+    td.MipLevels        = 1;
+    td.Format           = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    td.Flags            = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    D3D12_CLEAR_VALUE cv{};
+    cv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    cv.Color[3] = 1.f;
+
+    auto hp = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvBase = m_taaRtvHeap->GetCPUDescriptorHandleForHeapStart();
+
+    for (int i = 0; i < 2; ++i)
+    {
+        // Рождается в PIXEL_SHADER_RESOURCE: TaaPass сам переводит нужную в RT и обратно
+        ThrowIfFailed(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv,
+            IID_PPV_ARGS(&m_taaHistory[i])), "Create TAA history");
+
+        m_taaRtv[i] = rtvBase;
+        m_taaRtv[i].ptr += (SIZE_T)(i * m_rtvDescriptorSize);
+        m_device->CreateRenderTargetView(m_taaHistory[i].Get(), nullptr, m_taaRtv[i]);
+
+        // SRV в слотах [4N+10] и [4N+11]
+        D3D12_CPU_DESCRIPTOR_HANDLE srvH = m_cbvSrvHeap->GetCPUDescriptorHandleForHeapStart();
+        srvH.ptr += (SIZE_T)((4 * m_numMaterials + 10 + i) * m_cbvSrvDescriptorSize);
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format                  = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srvd.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Texture2D.MipLevels     = 1;
+        m_device->CreateShaderResourceView(m_taaHistory[i].Get(), &srvd, srvH);
+    }
+
+    m_taaCur   = 0;
+    m_taaReset = true;   // содержимое новых текстур не определено
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+bool RenderingSystem::BuildTaaPSO()
+{
+    UINT flags = 0;
+#if defined(_DEBUG)
+    flags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#endif
+    ComPtr<ID3DBlob> err;
+    auto compile = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& out)
+    {
+        err.Reset();
+        HRESULT hr = D3DCompileFromFile(L"Taa.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+            entry, target, flags, 0, &out, &err);
+        if (FAILED(hr)) {
+            if (err) throw std::runtime_error((char*)err->GetBufferPointer());
+            ThrowIfFailed(hr, "compile Taa.hlsl (файл должен лежать рядом с остальными .hlsl)");
+        }
+    };
+    compile("VSMain_Taa", "vs_5_0", m_taaVS);
+    compile("PSMain_Taa", "ps_5_0", m_taaPS);
+
+    // ── Root Signature ────────────────────────────────────────────────────
+    // Три SRV лежат в куче НЕ подряд (HDR [4N+5], глубина [4N+3], история [4N+10/11]),
+    // поэтому у каждого свой параметр-таблица из одного дескриптора.
+    {
+        D3D12_DESCRIPTOR_RANGE r[3]{};
+        r[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND }; // t0 текущий HDR
+        r[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND }; // t1 глубина
+        r[2] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND }; // t2 история
+
+        D3D12_ROOT_PARAMETER params[4]{};
+        for (int i = 0; i < 3; ++i)
+        {
+            params[i].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[i].DescriptorTable  = { 1, &r[i] };
+            params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        }
+        params[3].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[3].Descriptor.ShaderRegister = 0;
+        params[3].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+        // s0 — linear clamp (история, Catmull-Rom)
+        D3D12_STATIC_SAMPLER_DESC samp{};
+        samp.Filter           = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samp.MaxAnisotropy    = 1;
+        samp.ComparisonFunc   = D3D12_COMPARISON_FUNC_ALWAYS;
+        samp.MaxLOD           = D3D12_FLOAT32_MAX;
+        samp.ShaderRegister   = 0;
+        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters     = 4; rsd.pParameters   = params;
+        rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &samp;
+        rsd.Flags             = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        ComPtr<ID3DBlob> ser, rserr;
+        HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &ser, &rserr);
+        if (FAILED(hr)) {
+            if (rserr) throw std::runtime_error((char*)rserr->GetBufferPointer());
+            ThrowIfFailed(hr, "SerializeRS TAA");
+        }
+        ThrowIfFailed(m_device->CreateRootSignature(0, ser->GetBufferPointer(),
+            ser->GetBufferSize(), IID_PPV_ARGS(&m_taaRootSig)), "CreateRS TAA");
+    }
+
+    // ── PSO: полноэкранный треугольник -> history (RGBA16F), без глубины ──
+    {
+        D3D12_BLEND_DESC blend{};
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+        D3D12_RASTERIZER_DESC rast{};
+        rast.FillMode = D3D12_FILL_MODE_SOLID;
+        rast.CullMode = D3D12_CULL_MODE_NONE;
+        rast.DepthClipEnable = TRUE;
+
+        D3D12_DEPTH_STENCIL_DESC ds{};
+        ds.DepthEnable = FALSE; ds.StencilEnable = FALSE;
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature        = m_taaRootSig.Get();
+        pd.VS                    = { m_taaVS->GetBufferPointer(), m_taaVS->GetBufferSize() };
+        pd.PS                    = { m_taaPS->GetBufferPointer(), m_taaPS->GetBufferSize() };
+        pd.BlendState            = blend;
+        pd.RasterizerState       = rast;
+        pd.DepthStencilState     = ds;
+        pd.SampleMask            = UINT_MAX;
+        pd.InputLayout           = { nullptr, 0 };
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets      = 1;
+        pd.RTVFormats[0]         = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        pd.DSVFormat             = DXGI_FORMAT_UNKNOWN;
+        pd.SampleDesc.Count      = 1;
+
+        ThrowIfFailed(m_device->CreateGraphicsPipelineState(&pd,
+            IID_PPV_ARGS(&m_taaPSO)), "Create TAA PSO");
+    }
+
+    // ── Constant Buffer (upload, постоянно отображён) ─────────────────────
+    {
+        auto up = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto bd = BufDesc((UINT64)AlignCB((uint32_t)sizeof(TaaConstants)));
+        ThrowIfFailed(m_device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(&m_taaCB)), "TAA CB");
+        D3D12_RANGE rr{ 0, 0 };
+        ThrowIfFailed(m_taaCB->Map(0, &rr,
+            reinterpret_cast<void**>(&m_mappedTaaCB)), "Map TAA CB");
+    }
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TaaPass — смешивает текущий HDR-кадр с историей.
+//   вход:  m_hdrRT (слот 4N+5), глубина (4N+3), история прошлого кадра
+//   выход: другая history-текстура; возвращает её SRV-слот для PostFxPass
+// ─────────────────────────────────────────────────────────────────────────────
+uint32_t RenderingSystem::TaaPass()
+{
+    const uint32_t N = m_numMaterials;
+
+    // Меняем текстуры местами: пишем в новую, читаем из той, что писали в прошлом кадре
+    m_taaCur ^= 1;
+    const int cur  = m_taaCur;
+    const int prev = cur ^ 1;
+
+    // ── Константы ─────────────────────────────────────────────────────────
+    XMMATRIX view  = XMLoadFloat4x4(&m_view);
+    XMMATRIX vp    = view * XMLoadFloat4x4(&m_proj);    // без джиттера
+    XMMATRIX vpJ   = view * XMLoadFloat4x4(&m_projJ);   // с джиттером
+    XMMATRIX invJ  = XMMatrixInverse(nullptr, vpJ);
+
+    TaaConstants tc{};
+    XMStoreFloat4x4(&tc.InvViewProjJit, XMMatrixTranspose(invJ));
+    XMStoreFloat4x4(&tc.ViewProj,       XMMatrixTranspose(vp));
+    XMStoreFloat4x4(&tc.PrevViewProj,   XMMatrixTranspose(XMLoadFloat4x4(&m_prevViewProj)));
+    tc.ScreenSize    = { (float)m_width, (float)m_height };
+    tc.InvScreenSize = { 1.f / (float)m_width, 1.f / (float)m_height };
+    tc.Blend         = m_taaBlend;
+    tc.Reset         = m_taaReset ? 1 : 0;
+    tc.Mode          = m_taaMode;
+    tc.ClampGamma    = m_taaClampGamma;
+    std::memcpy(m_mappedTaaCB, &tc, sizeof(tc));
+
+    // ── Барьеры: глубина DEPTH_WRITE -> SRV; history[cur] SRV -> RT ───────
+    D3D12_RESOURCE_BARRIER b[2]{};
+    b[0].Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b[0].Transition = { m_depthStencilBuffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+    b[1].Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b[1].Transition = { m_taaHistory[cur].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+    m_cmdList->ResourceBarrier(2, b);
+
+    // ── Рисуем полноэкранный треугольник ──────────────────────────────────
+    m_cmdList->OMSetRenderTargets(1, &m_taaRtv[cur], TRUE, nullptr);
+    m_cmdList->SetPipelineState(m_taaPSO.Get());
+    m_cmdList->SetGraphicsRootSignature(m_taaRootSig.Get());
+    m_cmdList->RSSetViewports(1, &m_viewport);
+    m_cmdList->RSSetScissorRects(1, &m_scissorRect);
+    m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ID3D12DescriptorHeap* heaps[] = { m_cbvSrvHeap.Get() };
+    m_cmdList->SetDescriptorHeaps(1, heaps);
+
+    auto slotGpu = [&](uint32_t slot)
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = m_cbvSrvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)(slot * m_cbvSrvDescriptorSize);
+        return h;
+    };
+    m_cmdList->SetGraphicsRootDescriptorTable(0, slotGpu(4 * N + 5));            // t0: текущий HDR
+    m_cmdList->SetGraphicsRootDescriptorTable(1, slotGpu(4 * N + 3));            // t1: глубина
+    m_cmdList->SetGraphicsRootDescriptorTable(2, slotGpu(4 * N + 10 + prev));    // t2: история
+    m_cmdList->SetGraphicsRootConstantBufferView(3, m_taaCB->GetGPUVirtualAddress());
+    m_cmdList->DrawInstanced(3, 1, 0, 0);
+
+    // ── Барьеры обратно: глубина -> DEPTH_WRITE (следующий кадр рисует в неё),
+    //    history[cur] RT -> SRV (читает PostFx и следующий кадр TAA) ─────────
+    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_cmdList->ResourceBarrier(2, b);
+
+    m_taaReset = false;
+    return 4 * N + 10 + (uint32_t)cur;
 }

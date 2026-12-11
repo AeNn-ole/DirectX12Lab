@@ -99,6 +99,16 @@ void App::Update(float dt)
     const bool lodDown  = m_input->IsKeyDown(VK_PRIOR);   // PageUp   — детальнее
     static bool s_prevLodDbg = false, s_prevFreeze = false, s_prevModel = false;
     static bool s_prevLodUp = false, s_prevLodDown = false;
+    // TAA: T — вкл/выкл, Y — режим отладки (полный / без clamp / без репроекции / без джиттера)
+    const bool taaK     = m_input->IsKeyDown('T');
+    const bool taaModeK = m_input->IsKeyDown('Y');
+    static bool s_prevTaa = false, s_prevTaaMode = false;
+    // Сила сглаживания: ↑/↓ — размер (амплитуда джиттера), →/← — доля истории
+    const bool kUp    = m_input->IsKeyDown(VK_UP);
+    const bool kDown  = m_input->IsKeyDown(VK_DOWN);
+    const bool kRight = m_input->IsKeyDown(VK_RIGHT);
+    const bool kLeft  = m_input->IsKeyDown(VK_LEFT);
+    static bool s_prevUp = false, s_prevDown = false, s_prevRight = false, s_prevLeft = false;
     const bool tileUp   = m_input->IsKeyDown('M');
     const bool tileDown = m_input->IsKeyDown('N');
     const bool f4    = m_input->IsKeyDown(VK_F4);
@@ -156,6 +166,20 @@ void App::Update(float dt)
     if (modelK && !s_prevModel)
         m_renderer->ToggleModel();
 
+    // ── T: TAA вкл/выкл ───────────────────────────────────────────────────
+    if (taaK && !s_prevTaa)
+        m_renderer->ToggleTaa();
+
+    // ── Y: режим TAA (для демонстрации, что делает каждая часть алгоритма) ─
+    if (taaModeK && !s_prevTaaMode)
+        m_renderer->CycleTaaMode();
+
+    // ── ↑/↓: размер сглаживания TAA (шаг 0.25), →/←: доля истории ─────────
+    if (kUp    && !s_prevUp)    m_renderer->AdjustTaaJitterScale(+0.25f);
+    if (kDown  && !s_prevDown)  m_renderer->AdjustTaaJitterScale(-0.25f);
+    if (kRight && !s_prevRight) m_renderer->AdjustTaaHistory(0.8f);    // больше истории
+    if (kLeft  && !s_prevLeft)  m_renderer->AdjustTaaHistory(1.25f);   // меньше истории
+
     // ── PageUp / PageDown: дальность перехода между уровнями LOD ──────────
     if (lodDown && !s_prevLodDown)
         m_renderer->AdjustTerrainLod(1.15f);
@@ -197,6 +221,8 @@ void App::Update(float dt)
     m_prevF7    = f7;
     s_prevLodDbg = lodDbg;  s_prevFreeze = freezeK;  s_prevModel = modelK;
     s_prevLodUp  = lodUp;   s_prevLodDown = lodDown;
+    s_prevTaa    = taaK;    s_prevTaaMode = taaModeK;
+    s_prevUp = kUp;  s_prevDown = kDown;  s_prevRight = kRight;  s_prevLeft = kLeft;
     m_prevTileUp      = tileUp;
     m_prevTileDown    = tileDown;
     m_prevPlus  = plus;
@@ -217,6 +243,10 @@ void App::Update(float dt)
             cullMode = m_renderer->IsOctreeCullingOn()
                 ? "Frustum+Octree" : "Frustum";
 
+        static const char* kTaaModeNames[4] = { "ON", "ON no-clamp", "ON no-reproj", "ON no-jitter" };
+        const char* taaText = m_renderer->IsTaaOn()
+            ? kTaaModeNames[m_renderer->GetTaaMode() & 3] : "OFF";
+
         const TerrainStats& ts = m_renderer->GetTerrainStats();
         const float fps = (s_fpsTime > 0.f) ? (float)s_fpsFrames / s_fpsTime : 0.f;
         s_fpsTime = 0.f; s_fpsFrames = 0;
@@ -224,8 +254,8 @@ void App::Update(float dt)
         wchar_t title[512];
         swprintf_s(title,
             L"DX12 Terrain | FPS:%.0f | Nodes:%d (visited %d, culled %d) | Tris:%.2fM | Draws:%d | "
-            L"Cull:%hs | LOD x%.1f%hs%hs | L0:%d L1:%d L2:%d L3:%d L4:%d | Wire:%hs | "
-            L"F1 Cull  L LodColor  V Freeze  PgUp/PgDn LOD  Z Wire  O Model  Shift/Ctrl speed",
+            L"Cull:%hs | LOD x%.1f%hs%hs | L0:%d L1:%d L2:%d L3:%d L4:%d | Wire:%hs | TAA:%hs (size %.2f, hist %.0f%%) | "
+            L"F1 Cull  L LodColor  V Freeze  PgUp/PgDn LOD  Z Wire  O Model  T TAA  Y TAAmode  Up/Down size  Left/Right hist  Shift/Ctrl speed",
             fps, ts.nodesDrawn, ts.nodesTested, ts.nodesCulled,
             (double)ts.triangles / 1.0e6, ts.drawCalls,
             cullMode,
@@ -233,7 +263,9 @@ void App::Update(float dt)
             m_renderer->IsTerrainLodDebug() ? " [LodColor]" : "",
             m_renderer->IsTerrainFrozen()   ? " [FROZEN]"   : "",
             ts.perLevel[0], ts.perLevel[1], ts.perLevel[2], ts.perLevel[3], ts.perLevel[4],
-            m_renderer->IsWireframeOn() ? "ON" : "OFF");
+            m_renderer->IsWireframeOn() ? "ON" : "OFF",
+            taaText,
+            m_renderer->GetTaaJitterScale(), m_renderer->GetTaaHistoryPercent());
 
         SetWindowTextW(m_window->GetHwnd(), title);
     }
