@@ -111,6 +111,8 @@ bool RenderingSystem::Initialize(HWND hwnd, uint32_t width, uint32_t height)
     BuildPostFxPSO();
     CreateTaaResources();   // history-текстуры TAA (нужен HDR-формат и куча, поэтому после CreateHdrRT)
     BuildTaaPSO();
+    CreateAtmoResources();  // цель прохода атмосферы
+    BuildAtmoPSO();
     CreateShadowMap();
     BuildShadowPSO();
     CreateShadowAreaTexture();
@@ -469,7 +471,7 @@ bool RenderingSystem::BuildDescriptorViews()
 
     {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
-        hd.NumDescriptors = 4 * N + 12;  // (+2 слота TAA history: 4N+10, 4N+11) // N CBV + N albedo + N normal + N disp + 3 GBuf + 1 depth + 1 shadow map + 1 HDR RT + 1 shadow texture + 3 terrain (heightmap, node list, colormap)
+        hd.NumDescriptors = 4 * N + 13;  // (+2 слота TAA history: 4N+10/11, +1 слот атмосферы: 4N+12) // N CBV + N albedo + N normal + N disp + 3 GBuf + 1 depth + 1 shadow map + 1 HDR RT + 1 shadow texture + 3 terrain (heightmap, node list, colormap)
         hd.Type  = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ThrowIfFailed(m_device->CreateDescriptorHeap(&hd,
@@ -1370,7 +1372,7 @@ bool RenderingSystem::BuildTaaPSO()
 //   вход:  m_hdrRT (слот 4N+5), глубина (4N+3), история прошлого кадра
 //   выход: другая history-текстура; возвращает её SRV-слот для PostFxPass
 // ─────────────────────────────────────────────────────────────────────────────
-uint32_t RenderingSystem::TaaPass()
+uint32_t RenderingSystem::TaaPass(uint32_t srcSlot)
 {
     const uint32_t N = m_numMaterials;
 
@@ -1424,7 +1426,7 @@ uint32_t RenderingSystem::TaaPass()
         h.ptr += (SIZE_T)(slot * m_cbvSrvDescriptorSize);
         return h;
     };
-    m_cmdList->SetGraphicsRootDescriptorTable(0, slotGpu(4 * N + 5));            // t0: текущий HDR
+    m_cmdList->SetGraphicsRootDescriptorTable(0, slotGpu(srcSlot));              // t0: текущий HDR (после атмосферы)
     m_cmdList->SetGraphicsRootDescriptorTable(1, slotGpu(4 * N + 3));            // t1: глубина
     m_cmdList->SetGraphicsRootDescriptorTable(2, slotGpu(4 * N + 10 + prev));    // t2: история
     m_cmdList->SetGraphicsRootConstantBufferView(3, m_taaCB->GetGPUVirtualAddress());
@@ -1440,4 +1442,400 @@ uint32_t RenderingSystem::TaaPass()
 
     m_taaReset = false;
     return 4 * N + 10 + (uint32_t)cur;
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// АТМОСФЕРА (ЛР3) — однократное рассеяние Рэлея и Ми, камера внутри атмосферы.
+//
+// Порядок в кадре:  освещение (линейный HDR) -> AtmospherePass -> TAA -> PostFx
+// Сам расчёт — в Atmosphere.hlsl (ray marching). Здесь: ресурсы, параметры,
+// пресеты «чистая/грязная», управление солнцем и согласование света с атмосферой.
+// ═════════════════════════════════════════════════════════════════════════════
+
+// β Рэлея по формуле из лекции (слайд 18):
+//   β(λ) = 8π³ (n²-1)² / (3 N λ⁴) * (6+3pn)/(6-7pn)
+// n — показатель преломления воздуха, N — число молекул в м³, pn — деполяризация.
+// Зависимость λ⁻⁴ и даёт синее небо: короткие волны рассеиваются сильнее.
+// Длины волн RGB: 680, 550, 440 нм. Результат ≈ (5.5, 12.8, 31.4)·10⁻⁶ 1/м.
+static DirectX::XMFLOAT3 RayleighBetaRGB()
+{
+    const double n = 1.0003, N = 2.687e25, pn = 0.035;
+    const double lam[3] = { 680e-9, 550e-9, 440e-9 };
+    const double pi = 3.14159265358979323846;
+    float out[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        double k = 8.0 * pi * pi * pi * (n * n - 1.0) * (n * n - 1.0)
+                 / (3.0 * N * std::pow(lam[i], 4.0));
+        out[i] = (float)(k * (6.0 + 3.0 * pn) / (6.0 - 7.0 * pn));
+    }
+    return { out[0], out[1], out[2] };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+DirectX::XMFLOAT3 RenderingSystem::SunDirection() const
+{
+    const float el = DirectX::XMConvertToRadians(m_sunElevDeg);
+    const float az = DirectX::XMConvertToRadians(m_sunAzimDeg);
+    return { cosf(el) * sinf(az), sinf(el), cosf(el) * cosf(az) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Пресеты и ручное управление
+// ─────────────────────────────────────────────────────────────────────────────
+void RenderingSystem::SetAtmospherePreset(int preset)
+{
+    m_atmoPreset = (preset == 1) ? 1 : 0;
+    AtmoParams p;                      // «чистая»: видимость ~100+ км, слабое гало
+    if (m_atmoPreset == 1)             // «грязная»: ×20 аэрозолей, часть света поглощается
+    {
+        p.rayleigh  = 1.0f;
+        p.mie       = 10.0f;           // β_Ми = 2·10⁻⁴ 1/м (сильная дымка, лекция сл. 21)
+        p.mieG      = 0.65f;           // шире гало вокруг солнца
+        p.mieAlbedo = 0.90f;           // 10% рассеянного Ми света поглощается
+    }
+    else
+    {
+        p.rayleigh  = 1.0f;
+        p.mie       = 0.5f;            // β_Ми = 1·10⁻⁵ 1/м
+        p.mieG      = 0.80f;           // типичное значение для аэрозолей (лекция, сл. 21)
+        p.mieAlbedo = 0.98f;
+    }
+    m_atmoTarget = p;                  // m_atmo плавно догонит цель в UpdateAtmosphere
+}
+
+void RenderingSystem::AdjustRayleigh(float mul)
+{
+    m_atmo.rayleigh = (std::min)((std::max)(m_atmo.rayleigh * mul, 0.05f), 8.f);
+    m_atmoTarget = m_atmo; m_atmoPreset = -1;      // ручная настройка отменяет переход к пресету
+}
+
+void RenderingSystem::AdjustMie(float mul)
+{
+    m_atmo.mie = (std::min)((std::max)(m_atmo.mie * mul, 0.02f), 60.f);
+    m_atmoTarget = m_atmo; m_atmoPreset = -1;
+}
+
+void RenderingSystem::AdjustSunElevation(float deg)
+{
+    m_sunElevDeg = (std::min)((std::max)(m_sunElevDeg + deg, -10.f), 90.f);
+}
+
+void RenderingSystem::AdjustSunAzimuth(float deg)
+{
+    m_sunAzimDeg += deg;
+    if (m_sunAzimDeg >= 360.f) m_sunAzimDeg -= 360.f;
+    if (m_sunAzimDeg <    0.f) m_sunAzimDeg += 360.f;
+}
+
+void RenderingSystem::AdjustExposure(float mul)
+{
+    m_exposure = (std::min)((std::max)(m_exposure * mul, 0.1f), 10.f);
+}
+
+// Вызывается каждый кадр из Application::Update
+void RenderingSystem::UpdateAtmosphere(float dt)
+{
+    // Плавный переход к целевому пресету (постоянная времени ~0.6 с).
+    // «Сила» Ми меняется в десятки раз, поэтому интерполируем её в логарифме.
+    const float a = 1.f - expf(-dt / 0.6f);
+    m_atmo.rayleigh  += (m_atmoTarget.rayleigh  - m_atmo.rayleigh)  * a;
+    m_atmo.mieG      += (m_atmoTarget.mieG      - m_atmo.mieG)      * a;
+    m_atmo.mieAlbedo += (m_atmoTarget.mieAlbedo - m_atmo.mieAlbedo) * a;
+    m_atmo.mie = expf(logf(m_atmo.mie) + (logf(m_atmoTarget.mie) - logf(m_atmo.mie)) * a);
+
+    ApplySunToLights();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ослабление солнечного света атмосферой на пути от камеры до границы атмосферы.
+// Тот же интеграл, что SunOpticalDepth() в шейдере. Лекция (сл. 27): экстинкцию
+// можно считать общей для всей сцены и считать один раз для положения солнца.
+// Днём T ≈ белый, у горизонта T краснеет (синий и зелёный рассеялись по пути),
+// под горизонтом T = 0.
+// ─────────────────────────────────────────────────────────────────────────────
+DirectX::XMFLOAT3 RenderingSystem::ComputeSunTransmittance() const
+{
+    const double R  = kPlanetRadius;
+    const double h0 = (std::max)(m_eyePos.y, 1.f);
+    const DirectX::XMFLOAT3 s = SunDirection();
+
+    const double r  = R + h0;
+    const double mu = s.y;
+    const double sn = std::sqrt((std::max)(0.0, 1.0 - mu * mu));
+    if (mu < 0.0 && r * sn < R) return { 0.f, 0.f, 0.f };      // солнце за горизонтом
+
+    const double rt   = R + kAtmoHeight;
+    const double tTop = -r * mu + std::sqrt((std::max)((rt - r * sn) * (rt + r * sn), 0.0));
+
+    const int M = 32;
+    double odR = 0.0, odM = 0.0;
+    for (int i = 0; i < M; ++i)
+    {
+        const double u = (i + 0.5) / M;
+        const double t = tTop * u * u;
+        const double dt = tTop * 2.0 * u / M;
+        const double qx = s.x * t, qy = r + s.y * t, qz = s.z * t;
+        const double h = (std::max)(std::sqrt(qx * qx + qy * qy + qz * qz) - R, 0.0);
+        odR += std::exp(-h / kScaleHeightR) * dt;
+        odM += std::exp(-h / kScaleHeightM) * dt;
+    }
+
+    const DirectX::XMFLOAT3 bR = RayleighBetaRGB();
+    const double bMext = (double)kMieBase * m_atmo.mie / m_atmo.mieAlbedo;
+    return { (float)std::exp(-(bR.x * m_atmo.rayleigh * odR + bMext * odM)),
+             (float)std::exp(-(bR.y * m_atmo.rayleigh * odR + bMext * odM)),
+             (float)std::exp(-(bR.z * m_atmo.rayleigh * odR + bMext * odM)) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Один источник солнца для всего: небо, прямой свет и тени.
+// (Раньше Lights[0] и m_lightDir указывали в разные стороны.)
+// ─────────────────────────────────────────────────────────────────────────────
+void RenderingSystem::ApplySunToLights()
+{
+    const DirectX::XMFLOAT3 s = SunDirection();
+
+    // Прямой свет: направление ОТ солнца, цвет = пропускание атмосферы
+    m_lights[0].Type      = 0;
+    m_lights[0].Direction = { -s.x, -s.y, -s.z };
+    const DirectX::XMFLOAT3 T = ComputeSunTransmittance();
+    m_lights[0].Color     = { T.x, T.y, T.z, kSunDirect };
+
+    // Тени: карта теней строится по m_lightDir; не даём ей уйти ниже 4° над горизонтом
+    // (иначе тени растягиваются до бесконечности и карта вырождается)
+    const float el = DirectX::XMConvertToRadians((std::max)(m_sunElevDeg, 4.f));
+    const float az = DirectX::XMConvertToRadians(m_sunAzimDeg);
+    m_lightDir = { -cosf(el) * sinf(az), -sinf(el), -cosf(el) * cosf(az) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ресурсы: HDR-цель результата (читать и писать m_hdrRT одновременно нельзя)
+// ─────────────────────────────────────────────────────────────────────────────
+bool RenderingSystem::CreateAtmoResources()
+{
+    m_atmoRT.Reset();
+
+    if (!m_atmoRtvHeap)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.NumDescriptors = 1;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        ThrowIfFailed(m_device->CreateDescriptorHeap(&hd,
+            IID_PPV_ARGS(&m_atmoRtvHeap)), "Atmo RTV Heap");
+    }
+
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width            = m_width;
+    td.Height           = m_height;
+    td.DepthOrArraySize = 1;
+    td.MipLevels        = 1;
+    td.Format           = DXGI_FORMAT_R16G16B16A16_FLOAT;      // линейный HDR
+    td.SampleDesc.Count = 1;
+    td.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    td.Flags            = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    D3D12_CLEAR_VALUE cv{};
+    cv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    cv.Color[3] = 1.f;
+
+    auto hp = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    ThrowIfFailed(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv,
+        IID_PPV_ARGS(&m_atmoRT)), "Create Atmo RT");
+
+    m_atmoRtv = m_atmoRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    m_device->CreateRenderTargetView(m_atmoRT.Get(), nullptr, m_atmoRtv);
+
+    // SRV в слоте [4N+12]
+    D3D12_CPU_DESCRIPTOR_HANDLE srvH = m_cbvSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    srvH.ptr += (SIZE_T)((4 * m_numMaterials + 12) * m_cbvSrvDescriptorSize);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format                  = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    srvd.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvd.Texture2D.MipLevels     = 1;
+    m_device->CreateShaderResourceView(m_atmoRT.Get(), &srvd, srvH);
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+bool RenderingSystem::BuildAtmoPSO()
+{
+    UINT flags = 0;
+#if defined(_DEBUG)
+    flags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#endif
+    ComPtr<ID3DBlob> err;
+    auto compile = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& out)
+    {
+        err.Reset();
+        HRESULT hr = D3DCompileFromFile(L"Atmosphere.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+            entry, target, flags, 0, &out, &err);
+        if (FAILED(hr)) {
+            if (err) throw std::runtime_error((char*)err->GetBufferPointer());
+            ThrowIfFailed(hr, "compile Atmosphere.hlsl (файл должен лежать рядом с остальными .hlsl)");
+        }
+    };
+    compile("VSMain_Atmo", "vs_5_0", m_atmoVS);
+    compile("PSMain_Atmo", "ps_5_0", m_atmoPS);
+
+    // ── Root Signature: t0 сцена, t1 глубина, b0 константы ────────────────
+    {
+        D3D12_DESCRIPTOR_RANGE r[2]{};
+        r[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+        r[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
+
+        D3D12_ROOT_PARAMETER params[3]{};
+        for (int i = 0; i < 2; ++i)
+        {
+            params[i].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[i].DescriptorTable  = { 1, &r[i] };
+            params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        }
+        params[2].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[2].Descriptor.ShaderRegister = 0;
+        params[2].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters = 3; rsd.pParameters = params;     // сэмплеры не нужны: только Load()
+        rsd.Flags         = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+        ComPtr<ID3DBlob> ser, rserr;
+        HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &ser, &rserr);
+        if (FAILED(hr)) {
+            if (rserr) throw std::runtime_error((char*)rserr->GetBufferPointer());
+            ThrowIfFailed(hr, "SerializeRS Atmo");
+        }
+        ThrowIfFailed(m_device->CreateRootSignature(0, ser->GetBufferPointer(),
+            ser->GetBufferSize(), IID_PPV_ARGS(&m_atmoRootSig)), "CreateRS Atmo");
+    }
+
+    // ── PSO: полноэкранный треугольник -> RGBA16F, без глубины ────────────
+    {
+        D3D12_BLEND_DESC blend{};
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+        D3D12_RASTERIZER_DESC rast{};
+        rast.FillMode = D3D12_FILL_MODE_SOLID;
+        rast.CullMode = D3D12_CULL_MODE_NONE;
+        rast.DepthClipEnable = TRUE;
+
+        D3D12_DEPTH_STENCIL_DESC ds{};
+        ds.DepthEnable = FALSE; ds.StencilEnable = FALSE;
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature        = m_atmoRootSig.Get();
+        pd.VS                    = { m_atmoVS->GetBufferPointer(), m_atmoVS->GetBufferSize() };
+        pd.PS                    = { m_atmoPS->GetBufferPointer(), m_atmoPS->GetBufferSize() };
+        pd.BlendState            = blend;
+        pd.RasterizerState       = rast;
+        pd.DepthStencilState     = ds;
+        pd.SampleMask            = UINT_MAX;
+        pd.InputLayout           = { nullptr, 0 };
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets      = 1;
+        pd.RTVFormats[0]         = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        pd.DSVFormat             = DXGI_FORMAT_UNKNOWN;
+        pd.SampleDesc.Count      = 1;
+
+        ThrowIfFailed(m_device->CreateGraphicsPipelineState(&pd,
+            IID_PPV_ARGS(&m_atmoPSO)), "Create Atmo PSO");
+    }
+
+    // ── Constant Buffer (upload, постоянно отображён) ─────────────────────
+    {
+        auto up = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+        auto bd = BufDesc((UINT64)AlignCB((uint32_t)sizeof(AtmoConstants)));
+        ThrowIfFailed(m_device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(&m_atmoCB)), "Atmo CB");
+        D3D12_RANGE rr{ 0, 0 };
+        ThrowIfFailed(m_atmoCB->Map(0, &rr,
+            reinterpret_cast<void**>(&m_mappedAtmoCB)), "Map Atmo CB");
+    }
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AtmospherePass: читает освещённую сцену (srcSlot) и глубину, пишет в m_atmoRT.
+// Возвращает слот SRV результата для следующего прохода (TAA или PostFx).
+// ─────────────────────────────────────────────────────────────────────────────
+uint32_t RenderingSystem::AtmospherePass(uint32_t srcSlot)
+{
+    const uint32_t N = m_numMaterials;
+
+    // ── Константы ─────────────────────────────────────────────────────────
+    // Обратная матрица С джиттером: глубина записана в G-буфер с ним (как в Lighting)
+    XMMATRIX vpJ  = XMLoadFloat4x4(&m_view) * XMLoadFloat4x4(&m_projJ);
+    XMMATRIX invJ = XMMatrixInverse(nullptr, vpJ);
+
+    const XMFLOAT3 bR = RayleighBetaRGB();
+    const float bMs   = kMieBase * m_atmo.mie;                 // рассеяние Ми (одинаково по RGB)
+    const float bMe   = bMs / m_atmo.mieAlbedo;                // экстинкция Ми = рассеяние / альбедо
+
+    AtmoConstants ac{};
+    XMStoreFloat4x4(&ac.InvViewProj, XMMatrixTranspose(invJ));
+    ac.EyePos         = m_eyePos;
+    ac.PlanetRadius   = kPlanetRadius;
+    ac.SunDir         = SunDirection();
+    ac.AtmoHeight     = kAtmoHeight;
+    ac.BetaR          = { bR.x * m_atmo.rayleigh, bR.y * m_atmo.rayleigh, bR.z * m_atmo.rayleigh };
+    ac.ScaleHeightR   = kScaleHeightR;
+    ac.BetaMScat      = { bMs, bMs, bMs };
+    ac.ScaleHeightM   = kScaleHeightM;
+    ac.BetaMExt       = { bMe, bMe, bMe };
+    ac.MieG           = m_atmo.mieG;
+    ac.SunIntensity   = kSunIntensity;
+    ac.SunDisk        = 1.0f;
+    ac.ApplyToObjects = m_atmoOnObjects ? 1 : 0;
+    ac.ViewSamples    = 16;
+    ac.LightSamples   = 8;
+    ac.GroundAlbedo   = 0.25f;
+    ac.EyeAltitude    = (std::max)(m_eyePos.y, 1.f);           // y = 0 — уровень моря
+    std::memcpy(m_mappedAtmoCB, &ac, sizeof(ac));
+
+    // ── Барьеры: глубина DEPTH_WRITE -> SRV; m_atmoRT SRV -> RT ───────────
+    D3D12_RESOURCE_BARRIER b[2]{};
+    b[0].Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b[0].Transition = { m_depthStencilBuffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+    b[1].Type       = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b[1].Transition = { m_atmoRT.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET };
+    m_cmdList->ResourceBarrier(2, b);
+
+    // ── Полноэкранный треугольник ─────────────────────────────────────────
+    m_cmdList->OMSetRenderTargets(1, &m_atmoRtv, TRUE, nullptr);
+    m_cmdList->SetPipelineState(m_atmoPSO.Get());
+    m_cmdList->SetGraphicsRootSignature(m_atmoRootSig.Get());
+    m_cmdList->RSSetViewports(1, &m_viewport);
+    m_cmdList->RSSetScissorRects(1, &m_scissorRect);
+    m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ID3D12DescriptorHeap* heaps[] = { m_cbvSrvHeap.Get() };
+    m_cmdList->SetDescriptorHeaps(1, heaps);
+
+    auto slotGpu = [&](uint32_t slot)
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = m_cbvSrvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)(slot * m_cbvSrvDescriptorSize);
+        return h;
+    };
+    m_cmdList->SetGraphicsRootDescriptorTable(0, slotGpu(srcSlot));      // t0: сцена (линейный HDR)
+    m_cmdList->SetGraphicsRootDescriptorTable(1, slotGpu(4 * N + 3));    // t1: глубина
+    m_cmdList->SetGraphicsRootConstantBufferView(2, m_atmoCB->GetGPUVirtualAddress());
+    m_cmdList->DrawInstanced(3, 1, 0, 0);
+
+    // ── Барьеры обратно ───────────────────────────────────────────────────
+    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_cmdList->ResourceBarrier(2, b);
+
+    return 4 * N + 12;
 }

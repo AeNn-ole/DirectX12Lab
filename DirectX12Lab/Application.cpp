@@ -180,6 +180,37 @@ void App::Update(float dt)
     if (kRight && !s_prevRight) m_renderer->AdjustTaaHistory(0.8f);    // больше истории
     if (kLeft  && !s_prevLeft)  m_renderer->AdjustTaaHistory(1.25f);   // меньше истории
 
+    // ── Атмосфера (ЛР3) ───────────────────────────────────────────────────
+    //  1/2 — сила Рэлея −/+     3/4 — сила Ми −/+      (держите клавишу: плавно)
+    //  5/6 — высота солнца −/+  7/8 — азимут солнца −/+
+    //  9/0 — экспозиция −/+     P — «чистая» ↔ «грязная»   H — атмосфера на объектах вкл/выкл
+    {
+        const bool k1 = m_input->IsKeyDown('1'), k2 = m_input->IsKeyDown('2');
+        const bool k3 = m_input->IsKeyDown('3'), k4 = m_input->IsKeyDown('4');
+        const bool k5 = m_input->IsKeyDown('5'), k6 = m_input->IsKeyDown('6');
+        const bool k7 = m_input->IsKeyDown('7'), k8 = m_input->IsKeyDown('8');
+        const bool k9 = m_input->IsKeyDown('9'), k0 = m_input->IsKeyDown('0');
+        const bool kP = m_input->IsKeyDown('P'), kH = m_input->IsKeyDown('H');
+        static bool s_prevP = false, s_prevH = false;
+
+        if (k1) m_renderer->AdjustRayleigh(expf(-0.8f * dt));
+        if (k2) m_renderer->AdjustRayleigh(expf( 0.8f * dt));
+        if (k3) m_renderer->AdjustMie(expf(-1.2f * dt));
+        if (k4) m_renderer->AdjustMie(expf( 1.2f * dt));
+        if (k5) m_renderer->AdjustSunElevation(-30.f * dt);
+        if (k6) m_renderer->AdjustSunElevation( 30.f * dt);
+        if (k7) m_renderer->AdjustSunAzimuth(-40.f * dt);
+        if (k8) m_renderer->AdjustSunAzimuth( 40.f * dt);
+        if (k9) m_renderer->AdjustExposure(expf(-0.8f * dt));
+        if (k0) m_renderer->AdjustExposure(expf( 0.8f * dt));
+
+        if (kP && !s_prevP) m_renderer->ToggleAtmospherePreset();
+        if (kH && !s_prevH) m_renderer->ToggleAtmosphereObjects();
+        s_prevP = kP; s_prevH = kH;
+
+        m_renderer->UpdateAtmosphere(dt);   // плавный переход пресета + свет/тени за солнцем
+    }
+
     // ── PageUp / PageDown: дальность перехода между уровнями LOD ──────────
     if (lodDown && !s_prevLodDown)
         m_renderer->AdjustTerrainLod(1.15f);
@@ -247,15 +278,19 @@ void App::Update(float dt)
         const char* taaText = m_renderer->IsTaaOn()
             ? kTaaModeNames[m_renderer->GetTaaMode() & 3] : "OFF";
 
+        const int ap = m_renderer->GetAtmospherePreset();
+        const char* atmoName = (ap == 0) ? "clean" : (ap == 1) ? "dirty" : "custom";
+
         const TerrainStats& ts = m_renderer->GetTerrainStats();
         const float fps = (s_fpsTime > 0.f) ? (float)s_fpsFrames / s_fpsTime : 0.f;
         s_fpsTime = 0.f; s_fpsFrames = 0;
 
-        wchar_t title[512];
+        wchar_t title[768];
         swprintf_s(title,
             L"DX12 Terrain | FPS:%.0f | Nodes:%d (visited %d, culled %d) | Tris:%.2fM | Draws:%d | "
             L"Cull:%hs | LOD x%.1f%hs%hs | L0:%d L1:%d L2:%d L3:%d L4:%d | Wire:%hs | TAA:%hs (size %.2f, hist %.0f%%) | "
-            L"F1 Cull  L LodColor  V Freeze  PgUp/PgDn LOD  Z Wire  O Model  T TAA  Y TAAmode  Up/Down size  Left/Right hist  Shift/Ctrl speed",
+            L"Atm:%hs R%.2f M%.2f Sun %.0f/%.0f Haze:%hs Exp%.2f | "
+            L"F1 Cull  L LodColor  V Freeze  PgUp/PgDn LOD  Z Wire  O Model  T TAA  Y TAAmode  Up/Down size  Left/Right hist  P clean/dirty  H haze  1-2 Rayl  3-4 Mie  5-6 SunEl  7-8 SunAz  9-0 Exp  Shift/Ctrl speed",
             fps, ts.nodesDrawn, ts.nodesTested, ts.nodesCulled,
             (double)ts.triangles / 1.0e6, ts.drawCalls,
             cullMode,
@@ -265,7 +300,10 @@ void App::Update(float dt)
             ts.perLevel[0], ts.perLevel[1], ts.perLevel[2], ts.perLevel[3], ts.perLevel[4],
             m_renderer->IsWireframeOn() ? "ON" : "OFF",
             taaText,
-            m_renderer->GetTaaJitterScale(), m_renderer->GetTaaHistoryPercent());
+            m_renderer->GetTaaJitterScale(), m_renderer->GetTaaHistoryPercent(),
+            atmoName, m_renderer->GetRayleighStrength(), m_renderer->GetMieStrength(),
+            m_renderer->GetSunElevationDeg(), m_renderer->GetSunAzimuthDeg(),
+            m_renderer->IsAtmosphereObjectsOn() ? "ON" : "OFF", m_renderer->GetExposure());
 
         SetWindowTextW(m_window->GetHwnd(), title);
     }

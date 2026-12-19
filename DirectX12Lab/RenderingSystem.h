@@ -81,6 +81,25 @@ public:
     float GetTaaJitterScale()        const { return m_taaJitterScale; }
     float GetTaaHistoryPercent()     const { return (1.f - m_taaBlend) * 100.f; }
 
+    // ── Атмосфера (ЛР3 «Атмосферное рассеяние») ───────────────────────────
+    // Пресеты: 0 = «чистая», 1 = «грязная» (много аэрозолей Ми). Переход плавный.
+    void  SetAtmospherePreset(int preset);
+    void  ToggleAtmospherePreset()   { SetAtmospherePreset(m_atmoPreset == 1 ? 0 : 1); }
+    int   GetAtmospherePreset()      const { return m_atmoPreset; }       // -1 = значения подобраны вручную
+    void  ToggleAtmosphereObjects()  { m_atmoOnObjects = !m_atmoOnObjects; }
+    bool  IsAtmosphereObjectsOn()    const { return m_atmoOnObjects; }
+    void  AdjustRayleigh(float mul);        // сила рассеяния Рэлея (множитель)
+    void  AdjustMie(float mul);             // сила рассеяния Ми (множитель)
+    void  AdjustSunElevation(float deg);    // высота солнца над горизонтом, градусы
+    void  AdjustSunAzimuth(float deg);      // азимут солнца, градусы
+    void  AdjustExposure(float mul);        // экспозиция tone mapping
+    void  UpdateAtmosphere(float dt);       // плавный переход пресетов; свет и тени следуют за солнцем
+    float GetRayleighStrength()      const { return m_atmo.rayleigh; }
+    float GetMieStrength()           const { return m_atmo.mie; }
+    float GetSunElevationDeg()       const { return m_sunElevDeg; }
+    float GetSunAzimuthDeg()         const { return m_sunAzimDeg; }
+    float GetExposure()              const { return m_exposure; }
+
     bool  IsTessellationOn()     const { return m_tessellationEnabled; }
     bool  IsNormalMappingOn()    const { return m_normalMappingEnabled; }
     bool  IsWireframeOn()        const { return m_wireframe; }
@@ -137,7 +156,15 @@ private:
     bool     CreateTaaResources();   // две history-текстуры (ping-pong) + RTV + SRV
     bool     BuildTaaPSO();          // шейдер, корневая подпись, PSO, константный буфер
     void     UpdateJitter();         // m_projJ = m_proj + субпиксельный сдвиг
-    uint32_t TaaPass();              // resolve; возвращает слот SRV результата
+    uint32_t TaaPass(uint32_t srcSlot);   // resolve; читает srcSlot, возвращает слот SRV результата
+
+    // ── Атмосфера ─────────────────────────────────────────────────────────
+    bool     CreateAtmoResources();            // HDR-цель прохода атмосферы + RTV + SRV
+    bool     BuildAtmoPSO();                   // шейдер, корневая подпись, PSO, константный буфер
+    uint32_t AtmospherePass(uint32_t srcSlot); // небо + дымка; возвращает слот SRV результата
+    DirectX::XMFLOAT3 SunDirection() const;            // единичный вектор НА солнце
+    DirectX::XMFLOAT3 ComputeSunTransmittance() const; // ослабление солнечного света атмосферой (RGB)
+    void     ApplySunToLights();               // Lights[0], направление теней
 
 private:
     // ── Константы ─────────────────────────────────────────────────────────
@@ -161,6 +188,7 @@ private:
     //   [4N+6]            SRV → текстура затенённых областей
     //   [4N+7 .. 4N+9]    SRV → ландшафт (карта высот, список узлов, цвет)
     //   [4N+10, 4N+11]    SRV → TAA history 0 и 1 (ping-pong)
+    //   [4N+12]           SRV → результат прохода атмосферы
     // ─────────────────────────────────────────────────────────────────────
 
     // ── Вложенные структуры ───────────────────────────────────────────────
@@ -397,6 +425,8 @@ private:
         int   gMode;
         float gFishStrength;
         float gVhsStrength;
+        float gExposure;          // tone mapping (PostFx.hlsl)
+        float _padExp[3];
     };
 
     // ═══════════════════════════════════════════════════════════════════
@@ -426,6 +456,61 @@ private:
     Microsoft::WRL::ComPtr<ID3DBlob>             m_taaVS, m_taaPS;
     Microsoft::WRL::ComPtr<ID3D12Resource>       m_taaCB;
     uint8_t*                                     m_mappedTaaCB = nullptr;
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Атмосфера (см. Atmosphere.hlsl)
+    // ═══════════════════════════════════════════════════════════════════
+    // Физические константы модели. 1 единица сцены = 1 метр.
+    static constexpr float kPlanetRadius  = 6371000.f;   // радиус Земли, м
+    static constexpr float kAtmoHeight    = 60000.f;     // толщина атмосферы, м
+    static constexpr float kScaleHeightR  = 8400.f;      // шкала высот Рэлея (лекция, сл. 27)
+    static constexpr float kScaleHeightM  = 1250.f;      // шкала высот Ми     (лекция, сл. 27)
+    static constexpr float kMieBase       = 2.0e-5f;     // β Ми при «силе» 1.0, 1/м (лёгкая дымка, сл. 21)
+    static constexpr float kSunIntensity  = 20.f;        // яркость солнца в расчёте рассеяния
+    static constexpr float kSunDirect     = 1.6f;        // яркость прямого света на объектах (Lighting)
+
+    struct AtmoParams
+    {
+        float rayleigh   = 1.0f;    // множитель к физическому β Рэлея
+        float mie        = 0.5f;    // множитель к kMieBase (количество аэрозолей)
+        float mieG       = 0.80f;   // анизотропия фазовой функции Ми
+        float mieAlbedo  = 0.98f;   // альбедо однократного рассеяния Ми (1 = нет поглощения)
+    };
+    AtmoParams m_atmo{};            // текущие значения (плавно движутся к цели)
+    AtmoParams m_atmoTarget{};      // целевые значения пресета
+    int   m_atmoPreset    = 0;      // 0 чистая, 1 грязная, -1 свои
+    bool  m_atmoOnObjects = true;   // атмосферная перспектива на объектах
+    float m_sunElevDeg    = 35.f;   // высота солнца
+    float m_sunAzimDeg    = 150.f;  // азимут солнца (0 = +Z, 90 = +X)
+    float m_exposure      = 1.0f;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource>       m_atmoRT;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_atmoRtvHeap;
+    D3D12_CPU_DESCRIPTOR_HANDLE                  m_atmoRtv{};
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>  m_atmoRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  m_atmoPSO;
+    Microsoft::WRL::ComPtr<ID3DBlob>             m_atmoVS, m_atmoPS;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       m_atmoCB;
+    uint8_t*                                     m_mappedAtmoCB = nullptr;
+
+    // Раскладка должна совпадать с cbuffer AtmoCB в Atmosphere.hlsl
+    struct alignas(16) AtmoConstants
+    {
+        DirectX::XMFLOAT4X4 InvViewProj;                                  // транспонирована
+        DirectX::XMFLOAT3 EyePos;      float PlanetRadius;
+        DirectX::XMFLOAT3 SunDir;      float AtmoHeight;
+        DirectX::XMFLOAT3 BetaR;       float ScaleHeightR;
+        DirectX::XMFLOAT3 BetaMScat;   float ScaleHeightM;
+        DirectX::XMFLOAT3 BetaMExt;    float MieG;
+        float SunIntensity;
+        float SunDisk;
+        int   ApplyToObjects;
+        int   ViewSamples;
+        int   LightSamples;
+        float GroundAlbedo;
+        float EyeAltitude;
+        float _pad;
+    };
 
     // Раскладка должна совпадать с cbuffer TaaCB в Taa.hlsl
     struct alignas(16) TaaConstants

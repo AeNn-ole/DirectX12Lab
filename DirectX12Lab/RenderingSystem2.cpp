@@ -385,6 +385,7 @@ void RenderingSystem::PostFxPass(uint32_t srcSlot)
     pfc.gMode        = m_postFxMode;
     pfc.gFishStrength = m_fishStrength;
     pfc.gVhsStrength  = m_vhsStrength;
+    pfc.gExposure     = m_exposure;
     std::memcpy(m_mappedPostFxCB, &pfc, sizeof(pfc));
 
     // Back buffer RT
@@ -653,9 +654,10 @@ void RenderingSystem::Draw()
     GeometryPass();
     if (!m_wireframe) {
         LightingPass();
-        uint32_t postSrc = 4 * m_numMaterials + 5;     // HDR RT (без TAA)
+        uint32_t postSrc = 4 * m_numMaterials + 5;     // HDR RT (результат освещения, линейный)
+        postSrc = AtmospherePass(postSrc);             // небо + атмосферная перспектива (до tone mapping)
         if (m_taaEnabled)
-            postSrc = TaaPass();                       // HDR RT + история -> новая история
+            postSrc = TaaPass(postSrc);                // атмосфера + история -> новая история
         PostFxPass(postSrc);
     }
 
@@ -711,6 +713,7 @@ void RenderingSystem::OnResize(uint32_t width, uint32_t height)
     CreateShadowMap();
     CreateHdrRT();
     CreateTaaResources();   // история старого размера недействительна
+    CreateAtmoResources();  // цель атмосферы тоже зависит от размера окна
 
     m_viewport    = { 0, 0, (float)width, (float)height, 0, 1 };
     m_scissorRect = { 0, 0, (LONG)width,  (LONG)height };
